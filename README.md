@@ -173,13 +173,13 @@ Notes:
 
 Backend environment variables (`server/.env`):
 
-- `PORT` — server port, e.g. `5000`
-- `DATABASE_URL` — PostgreSQL connection string
-- `BASE_URL` — public base URL used in short link responses
+- `PORT` â€” server port, e.g. `5000`
+- `DATABASE_URL` â€” PostgreSQL connection string
+- `BASE_URL` â€” public base URL used in short link responses
 
 Frontend environment variables:
 
-- `VITE_API_URL` — backend base URL for API requests
+- `VITE_API_URL` â€” backend base URL for API requests
 
 ## Install & run
 
@@ -226,6 +226,35 @@ npm run dev
 - Express keeps the backend lightweight and easy to extend.
 
 ## Notes
+
+## Redis latency benchmark
+
+Measured on 2026-12-31 against the configured PostgreSQL and Upstash Redis services from this Windows development machine (Node.js v22.22.3). Raw timestamps, individual timings, and batch results are saved in [redis-latency-results.json](server/benchmarks/redis-latency-results.json).
+
+| Redirect path | Requests | Mean latency | p50 | p95 | Serial requests/sec* |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PostgreSQL lookup + PostgreSQL click increment | 60 | 519.77 ms | 512.52 ms | 530.81 ms | 1.92 |
+| Redis cache hit + Redis click tracking | 60 | 142.70 ms | 139.00 ms | 155.13 ms | 7.01 |
+| Redis cache miss + PostgreSQL lookup + cache fill + Redis click tracking | 60 | 460.64 ms | 447.31 ms | 543.65 ms | 2.17 |
+
+**Warm Redis redirects reduced mean latency by 72.55% (377.06 ms), or 3.64x faster, compared with the database baseline.** p95 latency fell by 70.78%. These results include moving click tracking from PostgreSQL updates to Redis counters; they do not isolate the benefit of URL caching alone. The database baseline is reconstructed using the existing model functions, not a benchmark of a historical commit.
+
+Method: a local Express HTTP harness invokes the existing redirect controller for both Redis paths, with the application's CORS and JSON middleware. Each mode runs three batches of 20 measured requests, with three unmeasured warmups per batch and rotated mode order. Concurrency is 1. Every response was checked for HTTP 301 and the expected Location header; all 180 measured requests passed. Redirects are not followed, so destination-site latency and browser redirect caching are excluded. Per-request console logging is suppressed for all modes.
+
+The hit path is prewarmed; the miss path deletes only the temporary URL's cache key before each request, outside the timed interval. The benchmark creates one temporary database record and removes that record, its Redis keys, and its active-clicks membership afterward. Cleanup completed successfully.
+
+*Serial requests/sec is 1000 divided by mean request latency, excluding setup, warmup, and cache eviction. It is not maximum sustainable throughput. These are small-sample, single-client development measurements over real remote-service connections, not production load-test results. Network distance, service load, concurrency, and cache-hit ratio can change results. Redis click synchronization back to PostgreSQL is outside the timed request. The hit path currently awaits three sequential Redis REST operations (GET, INCR, SADD).
+
+To reproduce with the credentials in `server/.env` (`DATABASE_URL`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`):
+
+```bash
+cd server
+node benchmarks/redis-latency.js
+```
+
+This overwrites the raw JSON result file; the table above records this completed run.
+
+## Usage notes
 
 - The frontend stores the last 10 shortened links in localStorage.
 - Click analytics can be refreshed manually from the UI.
