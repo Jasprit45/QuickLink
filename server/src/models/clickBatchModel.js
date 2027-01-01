@@ -7,10 +7,13 @@ async function applyClickBatch(pool, batch) {
     const inserted = await client.query(
       'INSERT INTO processed_click_batches (batch_id) VALUES ($1) ON CONFLICT DO NOTHING RETURNING batch_id', [batch.batchId]);
     if (inserted.rowCount) {
-      // Stable lock order avoids deadlocks across batches sharing URL rows.
-      for (const entry of [...batch.entries].sort((a,b) => a.code.localeCompare(b.code))) {
-        await client.query('UPDATE urls SET clicks = clicks + $1 WHERE short_code = $2', [entry.clicks, entry.code]);
-      }
+      // Lock in database sort order, then update the entire batch in one round trip.
+      // This also lets older 100-code batches fit a short HTTP processing window.
+      await client.query('SELECT short_code FROM urls WHERE short_code = ANY($1::text[]) ORDER BY short_code FOR UPDATE',
+        [batch.entries.map(entry => entry.code)]);
+      await client.query(`UPDATE urls AS u SET clicks = u.clicks + e.clicks
+        FROM jsonb_to_recordset($1::jsonb) AS e(code text, clicks bigint)
+        WHERE u.short_code = e.code`, [JSON.stringify(batch.entries)]);
     }
     await client.query('COMMIT');
     return Boolean(inserted.rowCount);

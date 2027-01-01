@@ -263,7 +263,13 @@ This overwrites the raw JSON result file; the table above records this completed
 
 ## RabbitMQ click synchronization
 
-Redirects record clicks in Redis. A scheduled producer sends immutable batches to RabbitMQ, and a separate worker applies them to PostgreSQL. Queue publishing is outside the redirect request. Analytics endpoints report committed PostgreSQL totals, so counts are eventually consistent.
+Redirects record clicks in Redis. A scheduled HTTP request publishes immutable batches to RabbitMQ and processes queued batches into PostgreSQL. Queue work is outside the redirect request. Analytics endpoints report committed PostgreSQL totals, so counts are eventually consistent.
+
+**Current deployment: Render Free Web Service + cron-job.org every five minutes.** Follow the [step-by-step free worker setup](docs/free-worker-setup.md). The root [render.yaml](render.yaml) uses `type: web`, `plan: free`, and `npm run worker:http`. It does not create a paid background worker.
+
+The new service exposes `GET /health` and authenticated `POST /internal/process-clicks`. Set a random `WORKER_SECRET` of at least 32 characters and send it as `Authorization: Bearer <secret>`. A request snapshots up to 20 codes, publishes up to five batches, and processes up to five messages. It stops taking more work after 12 seconds and interrupts active database/RabbitMQ work at 20 seconds; cleanup may add a few seconds. A 90-second owner-token Redis lock prevents ordinary overlapping requests. Unfinished work is retried on subsequent scheduled calls.
+
+`/health` checks liveness only. Logs report `Click sync result` with published/processed/quarantined counts; `limited: true` means a processing limit was reached. Free-tier cold starts and scheduler delays mean this is not immediate analytics. The existing daily Vercel cron is retained until you verify the replacement; then remove it and redeploy Vercel as described in the setup guide.
 
 ```mermaid
 flowchart LR
@@ -295,7 +301,7 @@ These are workload and deployment choices, not a claim that RabbitMQ is universa
 
 The guarantee is duplicate-safe application of a batch, not exactly-once capture of every HTTP request. Ambiguous Redis network failures and client retries can still affect request-level counting. Redis accounting keys must not expire or be evicted; configure durable storage and a suitable memory policy. A single-node development broker is not highly available; production quorum replication requires multiple broker nodes. Never delete database batch receipts while old messages can be replayed. Missing/deleted URLs are intentionally skipped. Do not reuse short codes while old batches remain outstanding.
 
-### Setup and rollout
+### Optional continuous-worker setup (alternative to the free HTTP service)
 
 1. Run `cd server` and `npm install`.
 2. Set `RABBITMQ_URL` in `server/.env` and in the producer/worker deployment environments. Use an authenticated `amqps://` endpoint for a remote broker. `RABBITMQ_QUEUE` defaults to `url-shortener.click-batches.v1`. See [server/.env.example](server/.env.example) for required settings.
@@ -331,4 +337,6 @@ node --test test/clickBatches.integration.test.js
 Remove-Item Env:RUN_CLICK_INTEGRATION
 ```
 
-Verified on 2027-01-01: eight offline tests passed, and the live Redis/PostgreSQL integration test passed separately. Concurrent recording/snapshots preserved all 40 clicks; concurrent duplicate deliveries did not double-count; a deliberately failed multi-row update rolled back its receipt and updates. Temporary test data was removed. Live RabbitMQ delivery has not been tested because no broker URL or local RabbitMQ/Docker runtime was configured. Production migration and deployment remain setup steps.
+Validation after the HTTP-worker implementation: 19 local/unit tests passed, the live Redis/PostgreSQL integration test passed, and a separate live RabbitMQ test passed (21 total). Coverage includes authentication, overlap handling, bounded message processing, failure before acknowledgement, duplicate-safe database updates, and RabbitMQ redelivery after closing an unacknowledged connection. Temporary database/Redis data and RabbitMQ test queues were removed. Render deployment and scheduler configuration still require the manual setup above.
+
+To run the isolated broker test, set `RUN_RABBIT_INTEGRATION=1` and run `node --test test/rabbitmq.integration.test.js` from `server/`. It creates temporary quorum queues on the configured broker, verifies confirms/redelivery, and removes them afterward. Ordinary `npm test` skips both external-service integration tests unless explicitly enabled.

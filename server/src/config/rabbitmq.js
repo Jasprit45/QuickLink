@@ -1,9 +1,17 @@
 const amqp = require('amqplib');
-async function openRabbit(client = amqp) {
+async function openRabbit(client = amqp, { signal, timeout = 10000 } = {}) {
   if (!process.env.RABBITMQ_URL) throw new Error('RABBITMQ_URL is required');
   const queue = process.env.RABBITMQ_QUEUE || 'url-shortener.click-batches.v1';
-  const connection = await client.connect(process.env.RABBITMQ_URL, { timeout: 10000 });
+  signal?.throwIfAborted();
+  const connection = await client.connect(process.env.RABBITMQ_URL, { timeout });
   connection.on('error', () => console.error('RabbitMQ connection error'));
+  // A deadline must interrupt queue declarations and reads as well as publishes.
+  const abort = () => connection.connection.stream.destroy();
+  signal?.addEventListener('abort', abort, { once: true });
+  if (signal?.aborted) {
+    abort();
+    signal.throwIfAborted();
+  }
   let channel;
   try {
     channel = await connection.createConfirmChannel();
@@ -11,6 +19,7 @@ async function openRabbit(client = amqp) {
     await channel.assertQueue(queue, { durable: true, arguments: { 'x-queue-type': 'quorum', 'x-delivery-limit': -1 } });
     await channel.assertQueue(`${queue}.failed`, { durable: true, arguments: { 'x-queue-type': 'quorum' } });
   } catch (error) {
+    signal?.removeEventListener('abort', abort);
     await connection.close().catch(() => {});
     throw error;
   }
@@ -19,7 +28,7 @@ async function openRabbit(client = amqp) {
       let returned = false;
       const onReturn = msg => { if (msg.properties.messageId === id) returned = true; };
       channel.on('return', onReturn);
-      const timer = setTimeout(() => finish(new Error('RabbitMQ confirmation timeout')), 10000);
+      const timer = setTimeout(() => finish(new Error('RabbitMQ confirmation timeout')), timeout);
       function finish(error) {
         clearTimeout(timer);
         channel.removeListener('return', onReturn);
@@ -36,8 +45,14 @@ async function openRabbit(client = amqp) {
     publish: batch => publishTo(queue, Buffer.from(JSON.stringify(batch)), batch.batchId),
     quarantine: msg => publishTo(`${queue}.failed`, msg.content, msg.properties.messageId || 'invalid'),
     close: async () => {
-      await channel.close().catch(() => {});
-      await connection.close().catch(() => {});
+      const timer = setTimeout(abort, 1000);
+      try {
+        await channel.close().catch(() => {});
+        await connection.close().catch(() => {});
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+      }
     },
   };
 }

@@ -5,7 +5,7 @@ redis.call('SADD', KEYS[2], ARGV[1])
 return 1`;
 const SNAPSHOT = `
 if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
-local codes = redis.call('SRANDMEMBER', KEYS[1], 100)
+local codes = redis.call('SRANDMEMBER', KEYS[1], tonumber(ARGV[4]))
 local entries = {}
 for _, code in ipairs(codes) do
   local count = tonumber(redis.call('GET', ARGV[3] .. 'click:' .. code) or '0')
@@ -21,7 +21,7 @@ for _, code in ipairs(codes) do
 end
 return #entries`;
 const CLAIM = `
-local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 20)
+local ids = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[3]))
 for _, id in ipairs(ids) do redis.call('ZADD', KEYS[1], ARGV[2], id) end
 return ids`;
 const COMPLETE = `
@@ -34,12 +34,12 @@ function createBatchStore(redis, namespace = '') {
   const batchKey = id => `${namespace}click_batch:${id}`;
   return {
     record: code => redis.eval(RECORD, [`${namespace}click:${code}`, `${namespace}active_clicks`], [code]),
-    snapshot: async () => {
+    snapshot: async (limit = 100) => {
       const id = randomUUID();
-      await redis.eval(SNAPSHOT, [`${namespace}active_clicks`, batchKey(id), pending], [id, Date.now(), namespace]);
+      await redis.eval(SNAPSHOT, [`${namespace}active_clicks`, batchKey(id), pending], [id, Date.now(), namespace, limit]);
       return id;
     },
-    claim: () => redis.eval(CLAIM, [pending], [Date.now(), Date.now() + 60000]),
+    claim: (limit = 20) => redis.eval(CLAIM, [pending], [Date.now(), Date.now() + 60000, limit]),
     get: id => redis.get(batchKey(id)),
     complete: id => redis.eval(COMPLETE, [batchKey(id), pending], [id]),
   };

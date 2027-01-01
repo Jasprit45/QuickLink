@@ -1,0 +1,28 @@
+# Scheduled HTTP worker on Render Free compute; subject to free-tier limits.
+# Enter credentials in Render; never commit them here.
+services:
+  - type: web
+    name: quicklink-click-sync-http
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm ci --omit=dev
+    startCommand: npm run worker:http
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: 22
+      - key: DATABASE_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: RABBITMQ_URL
+        sync: false
+      - key: RABBITMQ_QUEUE
+        sync: false
+      - key: WORKER_SECRET
+        sync: false
