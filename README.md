@@ -15,6 +15,7 @@ A full-stack URL shortener with React, Vite, Express, PostgreSQL, and analytics.
 - Environment variables
 - Install & run
 - Design decisions
+- RabbitMQ click synchronization
 
 ---
 
@@ -29,6 +30,7 @@ Key functionality:
 - Redirect service that increments click counts
 - Click analytics for single and bulk short codes
 - History of recent shortened links stored in browser localStorage
+- Up to five pinned favorites, kept separately from the ten rolling recent links
 - QR code generation, download, and native sharing support
 - Bulk delete of selected links from history
 
@@ -225,8 +227,6 @@ npm run dev
 - Axios simplifies frontend API requests and JSON handling.
 - Express keeps the backend lightweight and easy to extend.
 
-## Notes
-
 ## Redis latency benchmark
 
 Measured on 2026-12-31 against the configured PostgreSQL and Upstash Redis services from this Windows development machine (Node.js v22.22.3). Raw timestamps, individual timings, and batch results are saved in [redis-latency-results.json](server/benchmarks/redis-latency-results.json).
@@ -243,7 +243,7 @@ Method: a local Express HTTP harness invokes the existing redirect controller fo
 
 The hit path is prewarmed; the miss path deletes only the temporary URL's cache key before each request, outside the timed interval. The benchmark creates one temporary database record and removes that record, its Redis keys, and its active-clicks membership afterward. Cleanup completed successfully.
 
-*Serial requests/sec is 1000 divided by mean request latency, excluding setup, warmup, and cache eviction. It is not maximum sustainable throughput. These are small-sample, single-client development measurements over real remote-service connections, not production load-test results. Network distance, service load, concurrency, and cache-hit ratio can change results. Redis click synchronization back to PostgreSQL is outside the timed request. The hit path currently awaits three sequential Redis REST operations (GET, INCR, SADD).
+*Serial requests/sec is 1000 divided by mean request latency, excluding setup, warmup, and cache eviction. It is not maximum sustainable throughput. These are small-sample, single-client development measurements over real remote-service connections, not production load-test results. Network distance, service load, concurrency, and cache-hit ratio can change results. Redis click synchronization back to PostgreSQL is outside the timed request. The hit path in this historical run used three sequential Redis REST operations (GET, INCR, SADD). The current implementation combines INCR and SADD in one Lua call; these measurements predate that change.
 
 To reproduce with the credentials in `server/.env` (`DATABASE_URL`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`):
 
@@ -256,6 +256,79 @@ This overwrites the raw JSON result file; the table above records this completed
 
 ## Usage notes
 
-- The frontend stores the last 10 shortened links in localStorage.
+- The frontend stores up to 10 recent unpinned links plus 5 pinned favorites in localStorage. Use **Pin** beside a link to keep it at the top when new links are created. At five favorites, unpin one to make room. Unpinned favorites return to the front of recent history; explicitly deleting a favorite removes it too.
+- Favorites persist after reload in the same browser. There are no user accounts or cross-device synchronization; clearing browser storage removes saved history and favorites.
 - Click analytics can be refreshed manually from the UI.
 - QR generation and native sharing improve link distribution.
+
+## RabbitMQ click synchronization
+
+Redirects record clicks in Redis. A scheduled producer sends immutable batches to RabbitMQ, and a separate worker applies them to PostgreSQL. Queue publishing is outside the redirect request. Analytics endpoints report committed PostgreSQL totals, so counts are eventually consistent.
+
+```mermaid
+flowchart LR
+    Redirect --> Redis[Redis counters]
+    Redis --> Producer[Scheduled batch producer]
+    Producer --> RabbitMQ
+    RabbitMQ --> Worker[Node.js worker]
+    Worker --> PostgreSQL
+```
+
+### Why RabbitMQ instead of Kafka and other queues
+
+1. **The workload is a background task.** Each batch needs to update PostgreSQL successfully. RabbitMQ manual acknowledgements fit that lifecycle; Kafka's retained event log, offsets, and historical replay are not required for these aggregate counts.
+2. **Explicit delivery controls.** Durable quorum queues, persistent messages, publisher confirmations, and consumer prefetch provide the controls this worker needs. Database batch IDs handle duplicate deliveries; broker acknowledgements alone do not provide exactly-once database writes.
+3. **Portable deployment.** RabbitMQ can run locally in Docker or on managed infrastructure using AMQP. This avoids tying delivery to an HTTP push service such as QStash or an AWS-specific integration such as SQS. It does require operating or paying for a broker and a worker.
+4. **Separate queue storage from Redis caching.** Compared with a Redis-backed BullMQ deployment, RabbitMQ puts confirmed jobs in a separate broker. Redis still holds counters and pending batches, so durable Redis configuration remains essential.
+
+These are workload and deployment choices, not a claim that RabbitMQ is universally faster or cheaper. Kafka would be worth reconsidering for retained individual click events consumed by multiple analytics systems. See [RabbitMQ reliability](https://www.rabbitmq.com/docs/reliability), [quorum queues](https://www.rabbitmq.com/docs/quorum-queues), and [Kafka design](https://kafka.apache.org/design/).
+
+### Correctness and recovery
+
+- `urlService.js` records the increment and active-code membership in one Redis Lua script. Redis failures now reach the controller's 500 handler instead of being silently turned into a 404.
+- The producer atomically moves up to 100 active codes into a batch with a UUID. It clears only captured counters and memberships; new clicks accumulate separately. Pending batches have no TTL.
+- Each run claims up to 20 due batches for 60 seconds, then publishes persistent messages with mandatory routing and publisher confirmations. Expired claims can be retried; duplicates remain safe.
+- The worker inserts the batch ID into `processed_click_batches` and increments matching URL rows in one PostgreSQL transaction. An existing batch ID skips the updates. Transaction failure rolls back both the receipt and counts.
+- After commit, the worker removes the Redis pending batch, then acknowledges RabbitMQ. A crash or cleanup failure can cause redelivery but cannot apply the same batch twice.
+- Worker concurrency is one per process. Processing failures wait five seconds before requeueing. The queue disables the quorum delivery limit so a prolonged database outage does not silently discard jobs. Invalid payloads are confirmed into the durable `.failed` queue before acknowledging the original.
+- Broker outages leave clicks in Redis; producer crashes leave recoverable pending batches. Run the producer repeatedly to reconcile them. Monitor queue depth, `.failed` messages, worker errors, and pending batch age. Persistently failing valid batches require operator intervention.
+
+The guarantee is duplicate-safe application of a batch, not exactly-once capture of every HTTP request. Ambiguous Redis network failures and client retries can still affect request-level counting. Redis accounting keys must not expire or be evicted; configure durable storage and a suitable memory policy. A single-node development broker is not highly available; production quorum replication requires multiple broker nodes. Never delete database batch receipts while old messages can be replayed. Missing/deleted URLs are intentionally skipped. Do not reuse short codes while old batches remain outstanding.
+
+### Setup and rollout
+
+1. Run `cd server` and `npm install`.
+2. Set `RABBITMQ_URL` in `server/.env` and in the producer/worker deployment environments. Use an authenticated `amqps://` endpoint for a remote broker. `RABBITMQ_QUEUE` defaults to `url-shortener.click-batches.v1`. See [server/.env.example](server/.env.example) for required settings.
+3. Run `npm run migrate:clicks` to create the batch receipt table. This additive migration does not change existing URL rows.
+4. Disable the old sync handler and ensure no old invocation remains in flight before deploying the new producer and redirect code. The new producer understands existing `click:<code>` and `active_clicks` keys. Previously lost or duplicated counts cannot be reconstructed automatically.
+5. Run `npm run worker:clicks` as a persistent process with restart supervision, separate from the Vercel request handler.
+6. Run `npm run publish:clicks`, or invoke the existing authenticated `GET /api/internal/sync-clicks` endpoint. Its success response reports batches published, not database synchronization completion. Verify worker logs and PostgreSQL analytics afterward.
+
+For a local development broker (Docker required):
+
+```bash
+cd server
+docker compose -f compose.rabbitmq.yml up -d
+# Set RABBITMQ_URL=amqp://guest:guest@localhost:5672 in .env
+npm run migrate:clicks
+npm run worker:clicks
+# In another terminal, from server/:
+npm run publish:clicks
+```
+
+The existing `vercel.json` schedule remains daily. PostgreSQL analytics can therefore lag by a day or longer if work exceeds the per-run limit. For fresher counts, schedule the producer every minute on infrastructure that supports it. Each invocation snapshots at most 100 codes and sends at most 20 pending batches; size the schedule to drain the incoming workload. The standalone publish command can run through an external scheduler. Do not start an endless worker inside an HTTP request.
+
+### Validation
+
+`npm test` runs offline tests for validation, failed publishing, duplicate suppression, rollback, cleanup ordering, confirmations, unroutable messages, and broker negative acknowledgements.
+
+The opt-in integration test uses the configured Redis/PostgreSQL services with isolated temporary keys and a temporary database schema. It requires permission to create/drop that schema. In PowerShell:
+
+```powershell
+cd server
+$env:RUN_CLICK_INTEGRATION='1'
+node --test test/clickBatches.integration.test.js
+Remove-Item Env:RUN_CLICK_INTEGRATION
+```
+
+Verified on 2027-01-01: eight offline tests passed, and the live Redis/PostgreSQL integration test passed separately. Concurrent recording/snapshots preserved all 40 clicks; concurrent duplicate deliveries did not double-count; a deliberately failed multi-row update rolled back its receipt and updates. Temporary test data was removed. Live RabbitMQ delivery has not been tested because no broker URL or local RabbitMQ/Docker runtime was configured. Production migration and deployment remain setup steps.

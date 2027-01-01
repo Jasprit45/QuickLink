@@ -5,17 +5,37 @@ import { useEffect, useState } from 'react'
 import { deleteUrls, getBulkClicks, shortenUrl } from '../services/api';
 import toast from 'react-hot-toast';
 import { generateQRCode } from '../utils/generateQr';
+import { addLink, MAX_PINNED, normalizeLinks, readLinks, togglePin } from '../utils/linkHistory';
 
 export default function Home() {
 
     const [url, setUrl] = useState("");
     const [shortUrl, setShortUrl] = useState("");
     const [customAlias, setCustomAlias] = useState("");
-    const [history, setHistory] = useState([]);
+    const [history, setHistory] = useState(readLinks);
     const [loading, setLoading] = useState(false);
     const [qrCode, setQrCode] = useState("");
     const [showQR, setShowQR] = useState(false);
     const [selected, setSelected] = useState([]);
+    const pinnedCount = history.filter(link => link.pinned).length;
+
+    const updateHistory = (update) => {
+        const next = normalizeLinks(update(readLinks()));
+        try {
+            localStorage.setItem('links', JSON.stringify(next));
+        } catch {
+            toast.error('Could not save your links. Check browser storage permissions or space.');
+            return false;
+        }
+        setHistory(next);
+        setSelected(previous => previous.filter(code => next.some(link => link.shortCode === code)));
+        return true;
+    };
+
+    const handlePin = (code) => {
+        try { updateHistory(links => togglePin(links, code)); }
+        catch (error) { toast.error(error.message); }
+    };
     
 
     const handleSorten = async () => {
@@ -29,16 +49,7 @@ export default function Home() {
                 setUrl("");
                 setCustomAlias("");
             }
-            const existing = JSON.parse(localStorage.getItem("links")) || [];
-
-            const newHistory = [data, ...existing].slice(0, 10);
-
-            localStorage.setItem(
-            "links",
-            JSON.stringify(newHistory)
-            );
-
-            setHistory(newHistory);
+            if (data) updateHistory(links => addLink(links, data));
 
         } catch (error) {
             if (error.response?.status === 429) {
@@ -96,10 +107,14 @@ export default function Home() {
 
 
     useEffect(() => {
-        const storedLinks =
-        JSON.parse(localStorage.getItem("links")) || [];
-
-        setHistory(storedLinks);
+        const syncHistory = (event) => {
+            if (event.key === 'links' || event.key === null) {
+                setHistory(readLinks());
+                setSelected([]);
+            }
+        };
+        window.addEventListener('storage', syncHistory);
+        return () => window.removeEventListener('storage', syncHistory);
     }, []);
 
     const refreshAnalytics = async () => {
@@ -119,17 +134,10 @@ export default function Home() {
                 clickMap[item.short_code] = item.clicks;
             });
 
-            const updatedHistory = history.map((link) => ({
+            updateHistory(links => links.map((link) => ({
                 ...link,
-                clicks: clickMap[link.shortCode] || 0,
-            }));
-
-            setHistory(updatedHistory);
-
-            localStorage.setItem(
-                "links",
-                JSON.stringify(updatedHistory)
-            );
+                clicks: clickMap[link.shortCode] ?? link.clicks ?? 0,
+            })));
         } catch (error) {
             console.error(error);
         } finally {
@@ -140,21 +148,8 @@ export default function Home() {
     const handleDelete = async () => {
         try {
             
-            const data = await deleteUrls(selected);
-
-            const updatedHistory = history.filter(
-            link =>
-                !selected.includes(
-                link.shortCode
-                )
-            );
-
-            setHistory(updatedHistory);
-
-            localStorage.setItem(
-            "links",
-            JSON.stringify(updatedHistory)
-            );
+            await deleteUrls(selected);
+            updateHistory(links => links.filter(link => !selected.includes(link.shortCode)));
 
             setSelected([]);
         } catch (error) {
@@ -222,7 +217,7 @@ export default function Home() {
     </section>
     {history.length>0 &&(<section className="history">
       <div className="historyHeader">
-        <h2>Recent Links</h2>
+        <h2>Your Links</h2>
 
         <button
           onClick={refreshAnalytics}
@@ -232,6 +227,10 @@ export default function Home() {
           {loading ? "Refreshing..." : "Refresh"}
         </button>
       </div>
+        <p className="pinSummary" aria-live="polite">
+            {pinnedCount}/{MAX_PINNED} pinned · Pinned links stay saved when you create new links.
+            {' '}Saved in this browser. Unpinning returns a link to recent history.
+        </p>
         <div className="tableContainer">
         <table className="historyTable">
             <thead>
@@ -239,13 +238,14 @@ export default function Home() {
                 <th>Original URL</th>
                 <th>Short URL</th>
                 <th>Clicks</th>
+                <th>Favorite</th>
                 <th><button  onClick={handleDelete} disabled={!selected.length}>Delete</button></th>
             </tr>
             </thead>
 
             <tbody>
             {history.map((link) => (
-                <tr key={link.short_url}>
+                <tr key={link.shortCode} className={link.pinned ? 'pinnedRow' : undefined}>
                 <td className="originalLink">
                     {link.originalUrl}
                 </td>
@@ -264,8 +264,21 @@ export default function Home() {
                 <td className="clicks">
                     {link.clicks || 0}
                 </td>
+                <td>
+                    <button
+                        type="button"
+                        className="pinButton"
+                        aria-pressed={Boolean(link.pinned)}
+                        aria-label={`${link.pinned ? 'Unpin' : 'Pin'} ${link.short_url}`}
+                        disabled={!link.pinned && pinnedCount >= MAX_PINNED}
+                        title={!link.pinned && pinnedCount >= MAX_PINNED ? 'Unpin a link to free a slot' : undefined}
+                        onClick={() => handlePin(link.shortCode)}
+                    >
+                        {link.pinned ? 'Unpin' : 'Pin'}
+                    </button>
+                </td>
                 <td className='checkbox'>
-                    <input type="checkbox" checked={selected.includes(link.shortCode)} onChange={(e) => {
+                    <input type="checkbox" aria-label={`Select ${link.short_url} for deletion`} checked={selected.includes(link.shortCode)} onChange={(e) => {
                         if (e.target.checked) {
                             setSelected(prev => [ ...prev, link.shortCode ]);
                         } else {

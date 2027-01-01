@@ -1,40 +1,16 @@
-const {IncrementClicks ,findByCode} = require('../models/urlModel');
-const redis  = require('../config/redis')
-
-const findUrlByCode = async (code) => {
-    try {
-        const cachedUrl = await redis.get(`url:${code}`);
-        if(cachedUrl){
-            console.log("REDIS hitt --");
-            // await IncrementClicks(code);
-            await redis.incr(`click:${code}`);
-            await redis.sadd("active_clicks", code);
-            return cachedUrl;
-        }
-        console.log("Redis MISS");
-
-        const url = await findByCode(code);
-        if(!url) return null;
-
-        await redis.set(
-            `url:${code}`,
-            url.original_url,
-            {
-                ex:3600
-            }
-        );
-
-        await redis.incr(`click:${code}`);
-        await redis.sadd("active_clicks", code);
-
-        // await IncrementClicks(code);
-        return url.original_url;
-
-    } catch (error) {
-        
-    }
-}
-
-module.exports = {
-    findUrlByCode
-}
+const { findByCode } = require('../models/urlModel');
+const redis = require('../config/redis');
+const { createBatchStore } = require('./clickBatches');
+const clicks = createBatchStore(redis);
+const findUrlByCode = async code => {
+  let url = await redis.get(`url:${code}`);
+  if (!url) {
+    const row = await findByCode(code);
+    if (!row) return null;
+    url = row.original_url;
+    await redis.set(`url:${code}`, url, { ex: 3600 });
+  }
+  await clicks.record(code);
+  return url;
+};
+module.exports = { findUrlByCode };
