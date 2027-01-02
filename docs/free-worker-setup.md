@@ -56,6 +56,8 @@ Logs should show `HTTP click worker ready`. Open `https://<your-render-service>/
 
 ## 5. Configure cron-job.org
 
+**GitHub Actions alternative:** the repository includes `.github/workflows/sync-clicks.yml`. Use either Actions or cron-job.org, not both. For Actions, add repository secrets `WORKER_URL` (Render base URL, without `/internal/process-clicks`) and `WORKER_SECRET` (identical to Render). The database, Redis, and RabbitMQ secrets stay on Render and are not used by this workflow. Push the workflow to the default branch, then open Actions > Sync click counts > Run workflow. It calls the worker every five minutes at minutes 2, 7, 12, etc., and allows up to 120 seconds for cold starts and processing. Failed requests are retried by the next scheduled run, not an endless background process. GitHub schedules can be delayed and public-repository schedules are disabled after 60 days of inactivity. Standard hosted runners are free for public repositories; private repositories consume their plan's allowance. See [GitHub schedules](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows) and [billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions).
+
 Create one scheduled job:
 
 | Setting | Value |
