@@ -9,6 +9,7 @@
     "worker:clicks": "node src/workers/clickWorker.js",
     "worker:http": "node src/workers/httpClickWorker.js",
     "migrate:clicks": "node scripts/migrate-clicks.js",
+    "migrate:aliases": "node scripts/migrate-aliases.js",
     "publish:clicks": "node scripts/publish-clicks.js"
   },
   "author": "",

@@ -40,11 +40,11 @@ export default function Home() {
 
     const handleSorten = async () => {
         try {
-            const data = await shortenUrl(url, customAlias );
+            const data = await shortenUrl(url, customAlias.trim() );
             if(data) {
                 setShortUrl(data.short_url);
-                if(customAlias &&  data.shortCode != customAlias) {
-                     toast.error(`${customAlias} not available. Provided ${data.shortCode}`);
+                if(customAlias.trim() && data.shortCode !== customAlias.trim()) {
+                     toast(`Alias taken. Saved as ${data.shortCode}`);
                 }
                 setUrl("");
                 setCustomAlias("");
@@ -57,16 +57,18 @@ export default function Home() {
                 return;
             }
             console.error("Error in handleSorten : ", error);
+            toast.error(error.response?.data?.error || 'Could not shorten this URL. Please try again.');
         }
     }
 
-    const handleCopy = async () => {
+    const handleCopy = async (value = shortUrl) => {
         try {
-            await navigator.clipboard.writeText(shortUrl);
+            await navigator.clipboard.writeText(value);
             return toast.success("Copied to clipboard!");
         } catch (error) {
 
             console.error("Failed to Copy : ", error);
+            toast.error('Could not copy. Select the link and copy it manually.');
         }
     }
 
@@ -176,6 +178,8 @@ export default function Home() {
             <input
                 type="text"
                 placeholder="Custom alias (optional)"
+                maxLength={20}
+                aria-label="Custom alias: 3 to 20 letters, numbers, underscores or hyphens"
                 value={customAlias}
                 onChange={(e) => setCustomAlias(e.target.value)}
             />
@@ -191,7 +195,7 @@ export default function Home() {
                 <div  className="resultBox">
                     {shortUrl}
                 </div>
-                <button onClick={handleCopy}>Copy</button>
+                <button onClick={() => handleCopy()}>Copy</button>
                 <button onClick={handleShowQR}>Show QR</button>
             </div>
 
@@ -251,7 +255,7 @@ export default function Home() {
                 </td>
 
                 <td>
-                    <a
+                    <span className="shortLinkActions"><a
                     href={link.short_url}
                     target="_blank"
                     rel="noreferrer"
@@ -259,6 +263,14 @@ export default function Home() {
                     >
                     {link.short_url}
                     </a>
+                    <button type="button" className="copyIconButton"
+                        title="Copy short URL" aria-label={`Copy ${link.short_url}`}
+                        onClick={() => handleCopy(link.short_url)}>
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                            <rect x="8" y="8" width="12" height="12" rx="2" />
+                            <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
+                        </svg>
+                    </button></span>
                 </td>
 
                 <td className="clicks">

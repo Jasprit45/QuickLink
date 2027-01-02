@@ -16,6 +16,9 @@ A full-stack URL shortener with React, Vite, Express, PostgreSQL, and analytics.
 - Install & run
 - Design decisions
 - RabbitMQ click synchronization
+- GitHub Actions and Render workflow
+- Custom alias validation and collisions
+- Saved-link copying and favorites
 
 ---
 
@@ -31,6 +34,7 @@ Key functionality:
 - Click analytics for single and bulk short codes
 - History of recent shortened links stored in browser localStorage
 - Up to five pinned favorites, kept separately from the ten rolling recent links
+- Compact copy button for every saved short URL (up to 15 rows)
 - QR code generation, download, and native sharing support
 - Bulk delete of selected links from history
 
@@ -265,7 +269,7 @@ This overwrites the raw JSON result file; the table above records this completed
 
 Redirects record clicks in Redis. A scheduled HTTP request publishes immutable batches to RabbitMQ and processes queued batches into PostgreSQL. Queue work is outside the redirect request. Analytics endpoints report committed PostgreSQL totals, so counts are eventually consistent.
 
-**Current deployment: Render Free Web Service + cron-job.org every five minutes.** Follow the [step-by-step free worker setup](docs/free-worker-setup.md). The root [render.yaml](render.yaml) uses `type: web`, `plan: free`, and `npm run worker:http`. It does not create a paid background worker.
+**Current deployment: Render Free Web Service + GitHub Actions every five minutes.** Follow the [step-by-step free worker setup](docs/free-worker-setup.md). The root [render.yaml](render.yaml) uses `type: web`, `plan: free`, and `npm run worker:http`. It does not create a paid background worker.
 
 The new service exposes `GET /health` and authenticated `POST /internal/process-clicks`. Set a random `WORKER_SECRET` of at least 32 characters and send it as `Authorization: Bearer <secret>`. A request snapshots up to 20 codes, publishes up to five batches, and processes up to five messages. It stops taking more work after 12 seconds and interrupts active database/RabbitMQ work at 20 seconds; cleanup may add a few seconds. A 90-second owner-token Redis lock prevents ordinary overlapping requests. Unfinished work is retried on subsequent scheduled calls.
 
@@ -340,3 +344,54 @@ Remove-Item Env:RUN_CLICK_INTEGRATION
 Validation after the HTTP-worker implementation: 19 local/unit tests passed, the live Redis/PostgreSQL integration test passed, and a separate live RabbitMQ test passed (21 total). Coverage includes authentication, overlap handling, bounded message processing, failure before acknowledgement, duplicate-safe database updates, and RabbitMQ redelivery after closing an unacknowledged connection. Temporary database/Redis data and RabbitMQ test queues were removed. Render deployment and scheduler configuration still require the manual setup above.
 
 To run the isolated broker test, set `RUN_RABBIT_INTEGRATION=1` and run `node --test test/rabbitmq.integration.test.js` from `server/`. It creates temporary quorum queues on the configured broker, verifies confirms/redelivery, and removes them afterward. Ordinary `npm test` skips both external-service integration tests unless explicitly enabled.
+
+## GitHub Actions and Render workflow
+
+```mermaid
+flowchart TD
+    User[Open short URL] --> API[Vercel redirect API]
+    API --> Redis[Redis: increment click counter atomically]
+    Actions[GitHub Actions: every five minutes] -->|Authenticated POST| HTTP[Render Free HTTP worker]
+    HTTP -->|Snapshot pending counters| Redis
+    HTTP -->|Publish confirmed batches| RabbitMQ
+    RabbitMQ -->|Fetch up to five messages| HTTP
+    HTTP -->|Transaction: receipt plus increments| PostgreSQL
+    HTTP -->|After commit: cleanup and acknowledge| RabbitMQ
+    Refresh[Frontend Refresh] --> Analytics[Vercel analytics API]
+    Analytics --> PostgreSQL
+```
+
+The workflow is [.github/workflows/sync-clicks.yml](.github/workflows/sync-clicks.yml). It supports manual dispatch and a five-minute schedule, prevents overlapping GitHub jobs, validates its configuration, and reports HTTP status-specific errors. Push it to the default branch, then select **Actions > Sync click counts > Run workflow**. Re-running an old failed job uses that run's older workflow version; start a new run after pushing changes.
+
+GitHub needs only `WORKER_URL` (the Render HTTPS base URL, with no endpoint path) and `WORKER_SECRET`. GitHub does not directly connect to Redis, RabbitMQ, or PostgreSQL. Render needs `DATABASE_URL`, `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `RABBITMQ_URL`, `RABBITMQ_QUEUE`, and the same `WORKER_SECRET`. Secrets entered on GitHub are not copied to Render. Never put these credentials in frontend variables.
+
+Render configuration: Web Service, Free instance, root directory `server`, build `npm ci --omit=dev`, start `npm run worker:http`, health check `/health`. [render.yaml](render.yaml) contains these settings. Full manual instructions are in [free-worker-setup.md](docs/free-worker-setup.md). Use either GitHub Actions or cron-job.org as scheduler. Remove the legacy Vercel daily cron after verifying the replacement.
+
+Refresh reads PostgreSQL; it does not initiate synchronization. Expect the next successful scheduled run plus processing delay. Free-service cold starts, scheduler delays, and backlog can extend that time. HTTP 401 indicates authentication failure; 404/405 indicates a wrong route/service/deployment; 502/503/504 requires checking Render startup and processing logs. A health response proves liveness, not working database connections.
+
+## Custom alias validation and collisions
+
+- Optional aliases are trimmed. Empty text requests a generated seven-character code.
+- Custom aliases accept 3-20 ASCII letters, digits, underscores, and hyphens. They are case-sensitive. Invalid input returns HTTP 400 with a visible frontend error.
+- Reserved aliases (case-insensitive) are `api`, `health`, `internal`, `admin`, `favicon`, `robots`, and `sitemap`.
+- The database unique constraint on `urls.short_code` arbitrates collisions. Inserts use `ON CONFLICT (short_code) DO NOTHING`; there is no availability-check race between concurrent requests.
+- The requested alias is attempted first. If taken, a four-character random suffix is appended, e.g. `portfolio-Ab_2`. Further suffix collisions are retried. Generated short-code collisions are retried too. Six unsuccessful attempts return HTTP 503 so the user can retry. Existing links are never overwritten by creation.
+- The frontend displays the actual allocated alias when a suffix was needed. Aliases have no account ownership or reserved-name claim system; this is intended for a personal project.
+
+Before deployment, run from `server/`:
+
+```powershell
+npm.cmd run migrate:aliases
+```
+
+This migration widens `short_code` to `VARCHAR(255)` to accommodate aliases and suffixes if your older database used a shorter column. Keep the existing unique constraint. The migration is supplied but is not automatically applied to your production database. Existing short codes and URLs remain unchanged. As described above, avoid reusing deleted short codes while old click batches remain pending.
+
+## Saved-link copying and favorites
+
+Every row has a small two-sheet copy icon next to its short URL, including all five possible pinned favorites and ten recent links. It copies that row's URL without opening it or increasing its click count. Buttons support keyboard focus, accessible labels, and a tooltip. Successful copies show a toast; clipboard failures show a manual-copy suggestion. Clipboard access requires a supported browser and secure context (HTTPS or localhost).
+
+Favorites survive new-link creation and reload in the same browser; unpinned history rolls over at ten links. There is no user-account or cross-device synchronization.
+
+Validation commands: backend `npm test`; frontend `npm run build`, `npm run lint`, and `node --test test/linkHistory.test.js`. Alias tests cover invalid/reserved names, repeated suffix collisions, random-code collisions, retry exhaustion, and unrelated database errors.
+
+Latest checks for the copy/alias update: 23 backend tests passed (two opt-in external integration tests skipped), all three saved-history tests passed, and the frontend build and lint passed. Browser clipboard interaction was not automated. The alias-column migration has not been applied to the deployed database.

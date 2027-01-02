@@ -1,25 +1,13 @@
-const {createUrl ,getByCode} = require('../models/urlModel');
+const {createUrl} = require('../models/urlModel');
 const { findUrlByCode } = require('../services/urlService');
-const {generateCode, generateSuffix} = require('../utils/generateCode');
+const { createShortLink } = require('../services/createShortLink');
 require('dotenv').config();
 
 const shortenUrl = async(req,res) => {
    try {
     const  {originalUrl, customAlias} = req.body;
 
-    let  shortCode  = generateCode();
-    if(customAlias) {
-        const existing = await getByCode(customAlias);
-        
-        if(existing) {
-            const suffix = generateSuffix();
-            shortCode = `${customAlias}-${suffix}`;
-        } else shortCode = customAlias;
-    }
-        
-       
-
-    const newUrl = await createUrl(originalUrl, shortCode);
+    const newUrl = await createShortLink(originalUrl, customAlias, createUrl);
 
 
     const short_url = `${process.env.BASE_URL}/${newUrl.short_code}`;
@@ -32,9 +20,9 @@ const shortenUrl = async(req,res) => {
     });
    } catch (error) {
     console.error('shortenUrl error:', error.message);
-    return res.status(500).json({
+    return res.status(error.status === 503 ? 503 : 500).json({
         success: false,
-        error: 'Server error. Please try again.'
+        error: error.status === 503 ? error.message : 'Server error. Please try again.'
     });
    }
 }

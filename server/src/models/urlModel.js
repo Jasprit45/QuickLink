@@ -6,6 +6,7 @@ const createUrl = async (originalUrl, shortCode) => {
     const result = await pool.query(
         `INSERT INTO urls (original_url, short_code)
         VALUES ($1, $2)
+        ON CONFLICT (short_code) DO NOTHING
         RETURNING *`,
         [originalUrl, shortCode]
     );
