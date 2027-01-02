@@ -3,7 +3,7 @@ name: Sync click counts
 on:
   workflow_dispatch:
   schedule:
-    - cron: '3-58/5 * * * *'
+    - cron: '2,32 * * * *'
 
 permissions: {}
 
